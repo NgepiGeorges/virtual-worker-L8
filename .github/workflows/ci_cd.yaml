@@ -1,0 +1,97 @@
+# AI DISCLOSURE: Adapted from the CST8915 Lab 9 workflow with help from Claude (Anthropic, 2026).
+# Reviewed by Georges Ndongmo Ngepi for the CST8915 Final Project (Best Buy prototype).
+#
+# One workflow, copied into every component repository. Three jobs:
+#   1. test    -> runs ci/unit-tests.sh if the repo has one
+#   2. build   -> builds the Docker image and pushes two tags: <commit-sha> and "bestbuy"
+#   3. deploy  -> updates the image of the matching Kubernetes object in AKS
+#
+# Repository SECRETS:   DOCKER_USERNAME, DOCKER_PASSWORD (Docker Hub access token), KUBE_CONFIG_DATA (base64 kubeconfig)
+# Repository VARIABLES: DOCKER_IMAGE_NAME (example: store-front)
+#                       K8S_KIND          (deployment or cronjob; default deployment)
+#                       DEPLOYMENT_NAME   (name of the Deployment/CronJob in AKS)
+#                       CONTAINER_NAME    (name of the container inside it)
+
+name: CI/CD - Best Buy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:   # adds a "Run workflow" button in the Actions tab
+
+env:
+  IMAGE: ${{ secrets.DOCKER_USERNAME }}/${{ vars.DOCKER_IMAGE_NAME }}
+
+jobs:
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Run unit tests (ci/unit-tests.sh)
+        run: |
+          if [ -f ci/unit-tests.sh ]; then
+            bash ci/unit-tests.sh
+          else
+            echo "::notice::No ci/unit-tests.sh in this repository - no unit tests to run."
+          fi
+
+  build:
+    name: Build and push image
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: APP_VERSION=${{ github.sha }}
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:bestbuy
+
+  deploy:
+    name: Deploy to AKS
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+
+      - name: Update the image in AKS
+        env:
+          KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
+          K8S_KIND: ${{ vars.K8S_KIND || 'deployment' }}
+          DEPLOYMENT_NAME: ${{ vars.DEPLOYMENT_NAME }}
+          CONTAINER_NAME: ${{ vars.CONTAINER_NAME }}
+        run: |
+          if [ -z "$KUBE_CONFIG_DATA" ]; then
+            echo "::warning::KUBE_CONFIG_DATA is empty - image was pushed, deploy step skipped."
+            exit 0
+          fi
+          mkdir -p ~/.kube
+          echo "$KUBE_CONFIG_DATA" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+          echo "Deploying $IMAGE:${GITHUB_SHA} to $K8S_KIND/$DEPLOYMENT_NAME ($CONTAINER_NAME)"
+          kubectl set image "$K8S_KIND/$DEPLOYMENT_NAME" "$CONTAINER_NAME=$IMAGE:${GITHUB_SHA}"
+
+          if [ "$K8S_KIND" = "deployment" ]; then
+            kubectl rollout status "deployment/$DEPLOYMENT_NAME" --timeout=300s
+          fi
+          kubectl get "$K8S_KIND/$DEPLOYMENT_NAME" -o wide
